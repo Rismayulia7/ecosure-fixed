@@ -1,0 +1,230 @@
+--- app_before.py	2026-12-07 12:09:57.374106811 +0000
++++ app_after.py	2026-12-07 12:11:30.066368954 +0000
+@@ -8,6 +8,9 @@
+ import plotly.express as px
+ import plotly.graph_objects as go
+ import hashlib
++import hmac
++import secrets as pysecrets
++import html
+ import smtplib
+ from email.mime.text import MIMEText
+ from email.mime.multipart import MIMEMultipart
+@@ -476,11 +479,48 @@
+     conn.commit()
+     conn.close()
+ 
+-def make_hashes(password):
+-    return hashlib.sha256(str.encode(password)).hexdigest()
++# ==========================================
++# SECURITY FIX (TS-03): salted, iterated password hashing
++# Replaces unsalted single-round SHA-256 with PBKDF2-HMAC-SHA256,
++# 210,000 iterations (OWASP 2023 minimum recommendation) and a unique
++# per-user salt. Stored format: "pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>"
++# Uses only the Python standard library — no new dependency required.
++# ==========================================
++PBKDF2_ITERATIONS = 210_000
++
++def make_hashes(password: str) -> str:
++    salt = pysecrets.token_bytes(16)
++    dk = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, PBKDF2_ITERATIONS)
++    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
++
++def check_hashes(password: str, stored_value: str) -> bool:
++    # Backward-compatibility path for accounts created before this fix,
++    # whose stored value is a legacy bare SHA-256 hex digest (no '$' separators).
++    if stored_value and stored_value.count('$') != 3:
++        legacy_hash = hashlib.sha256(str.encode(password)).hexdigest()
++        return hmac.compare_digest(legacy_hash, stored_value)
++
++    try:
++        algo, iterations, salt_hex, hash_hex = stored_value.split('$')
++        salt = bytes.fromhex(salt_hex)
++        expected = bytes.fromhex(hash_hex)
++    except (ValueError, AttributeError):
++        return False
+ 
+-def check_hashes(password, hashed_text):
+-    return make_hashes(password) == hashed_text
++    dk = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, int(iterations))
++    return hmac.compare_digest(dk, expected)
++
++# ==========================================
++# SECURITY FIX (TS-04): registration input validation
++# Rejects malformed email addresses at the point of entry, closing the
++# primary path by which an attacker could store an HTML/script payload
++# in the `users.email` column for later Stored XSS (see render-time
++# escaping fix applied at both display sites below).
++# ==========================================
++EMAIL_PATTERN = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
++
++def is_valid_email(value: str) -> bool:
++    return bool(value) and bool(EMAIL_PATTERN.match(value.strip())) and len(value) <= 254
+ 
+ init_db()
+ 
+@@ -697,18 +737,25 @@
+                 
+                 if st.button("Create Account →", use_container_width=True):
+                     if new_user and new_email and new_password:
+-                        conn = sqlite3.connect('ecosure.db')
+-                        c = conn.cursor()
+-                        try:
+-                            c.execute(
+-                                'INSERT INTO users(fullname, email, password) VALUES (?,?,?)',
+-                                (new_user, new_email, make_hashes(new_password))
+-                            )
+-                            conn.commit()
+-                            st.success("✅ Account created successfully! Please sign in.")
+-                        except sqlite3.IntegrityError:
+-                            st.error("❌ Email already registered.")
+-                        conn.close()
++                        # SECURITY FIX (TS-04): reject malformed email addresses before
++                        # they are ever persisted, closing off the Stored XSS entry point.
++                        if not is_valid_email(new_email):
++                            st.error("❌ Please enter a valid email address.")
++                        elif len(new_password) < 8:
++                            st.error("❌ Password must be at least 8 characters.")
++                        else:
++                            conn = sqlite3.connect('ecosure.db')
++                            c = conn.cursor()
++                            try:
++                                c.execute(
++                                    'INSERT INTO users(fullname, email, password) VALUES (?,?,?)',
++                                    (new_user, new_email.strip(), make_hashes(new_password))
++                                )
++                                conn.commit()
++                                st.success("✅ Account created successfully! Please sign in.")
++                            except sqlite3.IntegrityError:
++                                st.error("❌ Email already registered.")
++                            conn.close()
+                     else:
+                         st.warning("Please fill in all fields.")
+             
+@@ -726,9 +773,14 @@
+         # Top bar with user info
+         col_welcome, col_signout = st.columns([4, 1])
+         with col_welcome:
++            # SECURITY FIX (TS-04): HTML-escape the stored email before interpolating
++            # it into an unsafe_allow_html=True block. This is a defence-in-depth
++            # measure on top of the registration-time validation above, so that even
++            # a pre-existing/legacy record cannot break out of the HTML context.
++            safe_email = html.escape(st.session_state['user_email'])
+             st.markdown(f"""
+                 <p style="color: #666; font-size: 0.9rem; margin: 0;">
+-                    Welcome back, <strong style="color: #1B4332;">{st.session_state['user_email']}</strong>
++                    Welcome back, <strong style="color: #1B4332;">{safe_email}</strong>
+                 </p>
+             """, unsafe_allow_html=True)
+         with col_signout:
+@@ -818,9 +870,16 @@
+                     help="Maximum file size: 10MB"
+                 )
+                 
++                MAX_CV_SIZE_BYTES = 10 * 1024 * 1024  # 10MB, matching the UI's stated limit
++
+                 if st.button("🚀 Submit Application", use_container_width=True, type="primary"):
+                     if uploaded_file:
+-                        if not api_ready:
++                        # SECURITY FIX (Input Validation — CV upload): the UI previously
++                        # claimed a 10MB limit that was never actually enforced in code.
++                        if uploaded_file.size > MAX_CV_SIZE_BYTES:
++                            st.error(f"⚠️ File is too large ({uploaded_file.size / (1024*1024):.1f}MB). "
++                                     f"Maximum allowed size is 10MB.")
++                        elif not api_ready:
+                             st.error("⚠️ Please configure your API key in the sidebar first.")
+                         else:
+                             with st.status("🔄 Processing your application...", expanded=True) as status:
+@@ -973,12 +1032,32 @@
+             
+             st.markdown("<br>", unsafe_allow_html=True)
+             
+-            if st.button("Unlock Dashboard →", use_container_width=True):
+-                if hr_password == "admin123":
++            # SECURITY FIX (TS-01): the HR password is no longer hardcoded in source
++            # control. It is read as a pre-hashed value from Streamlit secrets
++            # (.streamlit/secrets.toml, which is already git-ignored in this project,
++            # consistent with how GEMINI_API_KEY / EMAIL_PASS are already handled
++            # above). A per-session failed-attempt counter provides basic lockout
++            # protection against online password guessing.
++            if 'hr_login_attempts' not in st.session_state:
++                st.session_state['hr_login_attempts'] = 0
++
++            MAX_HR_LOGIN_ATTEMPTS = 5
++
++            if st.session_state['hr_login_attempts'] >= MAX_HR_LOGIN_ATTEMPTS:
++                st.error("🔒 Too many failed attempts. Please restart the application to try again.")
++            elif st.button("Unlock Dashboard →", use_container_width=True):
++                hr_password_hash = st.secrets.get("HR_ADMIN_PASSWORD_HASH", None)
++                if not hr_password_hash:
++                    st.error("⚠️ HR_ADMIN_PASSWORD_HASH is not configured in .streamlit/secrets.toml. "
++                             "Access is denied until an administrator sets this value.")
++                elif hr_password and check_hashes(hr_password, hr_password_hash):
+                     st.session_state['hr_logged_in'] = True
++                    st.session_state['hr_login_attempts'] = 0
+                     st.rerun()
+                 else:
+-                    st.error("❌ Invalid password")
++                    st.session_state['hr_login_attempts'] += 1
++                    remaining = MAX_HR_LOGIN_ATTEMPTS - st.session_state['hr_login_attempts']
++                    st.error(f"❌ Invalid password. {remaining} attempt(s) remaining.")
+     
+     else:
+         # HR Dashboard Header
+@@ -997,12 +1076,26 @@
+                     st.session_state['hr_logged_in'] = False
+                     st.rerun()
+             with col_reset:
++                # MINOR FIX (Data Integrity): the Reset control previously deleted
++                # all application records immediately and irreversibly on a single
++                # click. A confirmation step now guards against accidental data loss.
+                 if st.button("🗑️ Reset", use_container_width=True):
+-                    conn = sqlite3.connect('ecosure.db')
+-                    conn.execute("DELETE FROM analysis_results")
+-                    conn.commit()
+-                    conn.close()
+-                    st.rerun()
++                    st.session_state['confirm_reset'] = True
++                if st.session_state.get('confirm_reset'):
++                    st.warning("⚠️ This will permanently delete ALL application records.")
++                    c_yes, c_no = st.columns(2)
++                    with c_yes:
++                        if st.button("Yes, delete everything", use_container_width=True, type="primary"):
++                            conn = sqlite3.connect('ecosure.db')
++                            conn.execute("DELETE FROM analysis_results")
++                            conn.commit()
++                            conn.close()
++                            st.session_state['confirm_reset'] = False
++                            st.rerun()
++                    with c_no:
++                        if st.button("Cancel", use_container_width=True):
++                            st.session_state['confirm_reset'] = False
++                            st.rerun()
+         
+         st.markdown("<br>", unsafe_allow_html=True)
+         
+@@ -1157,13 +1250,21 @@
+                     col_info, col_action = st.columns([2, 1])
+                     
+                     with col_info:
++                        # SECURITY FIX (TS-04): escape all candidate-supplied values
++                        # before rendering them into this unsafe_allow_html=True block.
++                        # This is the higher-severity rendering site, since a payload
++                        # stored by a malicious applicant would otherwise execute in
++                        # the browser of an authenticated HR user.
++                        safe_candidate_email = html.escape(str(candidate['candidate_email']))
++                        safe_job_title = html.escape(str(candidate['job_title']))
++                        safe_status = html.escape(str(candidate['status']))
+                         st.markdown(f"""
+                             <div class="glass-card">
+                                 <h3 style="color: #1B4332; margin-bottom: 15px;">Candidate Profile</h3>
+-                                <p><strong>Email:</strong> {candidate['candidate_email']}</p>
+-                                <p><strong>Position:</strong> {candidate['job_title']}</p>
++                                <p><strong>Email:</strong> {safe_candidate_email}</p>
++                                <p><strong>Position:</strong> {safe_job_title}</p>
+                                 <p><strong>Score:</strong> {candidate['score_val']}/100</p>
+-                                <p><strong>Current Status:</strong> {candidate['status']}</p>
++                                <p><strong>Current Status:</strong> {safe_status}</p>
+                             </div>
+                         """, unsafe_allow_html=True)
+                         

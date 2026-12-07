@@ -1,0 +1,88 @@
+Extracted the following block verbatim from app_after.py for execution:
+----------------------------------------------------------------------
+PBKDF2_ITERATIONS = 210_000
+
+def make_hashes(password: str) -> str:
+    salt = pysecrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
+
+def check_hashes(password: str, stored_value: str) -> bool:
+    # Backward-compatibility path for accounts created before this fix,
+    # whose stored value is a legacy bare SHA-256 hex digest (no '$' separators).
+    if stored_value and stored_value.count('$') != 3:
+        legacy_hash = hashlib.sha256(str.encode(password)).hexdigest()
+        return hmac.compare_digest(legacy_hash, stored_value)
+
+    try:
+        algo, iterations, salt_hex, hash_hex = stored_value.split('$')
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(hash_hex)
+    except (ValueError, AttributeError):
+        return False
+
+    dk = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, int(iterations))
+    return hmac.compare_digest(dk, expected)
+
+# ==========================================
+# SECURITY FIX (TS-04): registration input validation
+# Rejects malformed email addresses at the point of entry, closing the
+# primary path by which an attacker could store an HTML/script payload
+# in the `users.email` column for later Stored XSS (see render-time
+# escaping fix applied at both display sites below).
+# ==========================================
+EMAIL_PATTERN = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+
+def is_valid_email(value: str) -> bool:
+    return bool(value) and bool(EMAIL_PATTERN.match(value.strip())) and len(value) <= 254
+----------------------------------------------------------------------
+
+======================================================================
+TEST 1 - Password hashing: salting and strength (TS-03)
+======================================================================
+make_hashes('CorrectHorseBatteryStaple') call #1 -> pbkdf2_sha256$210000$a912d4902acf2e1ba59a1fe8b23276bf$e177e679939056e1a503bcb04a6a94ca2f9c9020312a35dd81ad702fc018751c
+make_hashes('CorrectHorseBatteryStaple') call #2 -> pbkdf2_sha256$210000$c9318890b06039d468b09d9182bfe889$664ce602b9275961fa20ce5f531e19bc16883a2bd921e6f1578afe43632c6732
+Two hashes of the SAME password are DIFFERENT (i.e. salted): True
+check_hashes(correct password)  -> True
+check_hashes(wrong password)    -> False
+
+Simulated pre-fix account record (legacy bare SHA-256 hash): 7abdae32d3c9fd31959fd66c8c48de11bdff24b1dad2542f46faa0ebc50329fe
+check_hashes() still validates this legacy account correctly -> True
+
+BEFORE this fix: two SHA-256 hashes of the same password were IDENTICAL: True  (no salt -> vulnerable to precomputed/rainbow-table attack)
+
+======================================================================
+TEST 2 - Registration email validation (closes the TS-04 entry point)
+======================================================================
+[PASS] is_valid_email('student@example.com') -> True (expected True)
+[PASS] is_valid_email('hr.manager+test@ecosure.id') -> True (expected True)
+[PASS] is_valid_email('<img src=x onerror=alert(1)>') -> False (expected False)
+[PASS] is_valid_email("<script>alert('xss')</script>@evil.com") -> False (expected False)
+[PASS] is_valid_email('not-an-email') -> False (expected False)
+[PASS] is_valid_email('') -> False (expected False)
+
+All registration-input-validation test cases passed: True
+
+======================================================================
+TEST 3 - Render-time HTML escaping (defence in depth for TS-04)
+======================================================================
+Stored value : <img src=x onerror=alert('XSS')>
+Rendered as  : &lt;img src=x onerror=alert(&#x27;XSS&#x27;)&gt;
+HTML/script tags neutralised: True
+--------------------------------------------------
+Stored value : <b>XSS-TEST</b>
+Rendered as  : &lt;b&gt;XSS-TEST&lt;/b&gt;
+HTML/script tags neutralised: True
+--------------------------------------------------
+Stored value : normal.user@example.com
+Rendered as  : normal.user@example.com
+HTML/script tags neutralised: True
+--------------------------------------------------
+
+======================================================================
+TEST 4 - HR password no longer hardcoded in source (TS-01)
+======================================================================
+Literal string 'admin123' present in app_before.py (original) : True
+Literal string 'admin123' present in app_after.py  (patched)  : False
+Password now sourced from st.secrets['HR_ADMIN_PASSWORD_HASH'] in app_after.py : True
+Failed-attempt lockout counter ('hr_login_attempts') present in app_after.py  : True
